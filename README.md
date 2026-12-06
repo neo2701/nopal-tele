@@ -27,6 +27,7 @@ Setup lengkap container Docker untuk Bot Telegram pemesanan kafe (`Node.js`), da
 
 ## Akses Database dengan phpMyAdmin
 
+### Lokal
 1. Buka browser dan kunjungi:
    **http://localhost:8080**
 2. Login menggunakan salah satu kredensial dari `.env`:
@@ -36,6 +37,18 @@ Setup lengkap container Docker untuk Bot Telegram pemesanan kafe (`Node.js`), da
    - **Root (akses penuh)**:
      - Username: `root`
      - Password: `root_password_123`
+
+### Via Cloudflare Tunnel
+Secara default `BIND_IP=127.0.0.1` membatasi port `8080` dan `3306` hanya ke localhost server (tidak terbuka langsung ke IP publik) serta `phpmyadmin/config.user.inc.php` otomatis membaca header `X-Forwarded-Proto: https` dari Cloudflare.
+
+1. Di **Cloudflare Zero Trust → Networks → Tunnels → Public Hostname**, arahkan domain (misal `pma.domainanda.com`) ke:
+   - **Service Type**: `HTTP`
+   - **URL**: `localhost:8080` *(jika `cloudflared` berjalan di host)* atau `kafe_phpmyadmin:80` *(jika `cloudflared` berjalan di network Docker yang sama)*
+2. *(Disarankan)* Lindungi endpoint phpMyAdmin dengan **Cloudflare Access** (Zero Trust Application Policy) agar hanya email/akun Anda yang bisa membuka halaman login phpMyAdmin.
+3. Restart container jika baru memperbarui konfigurasi:
+   ```bash
+   docker compose up -d
+   ```
 
 ## Perintah Bot Telegram
 
