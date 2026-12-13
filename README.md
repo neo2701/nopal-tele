@@ -6,7 +6,7 @@ Setup lengkap container Docker untuk Bot Telegram pemesanan kafe (`Node.js`), da
 
 - `docker-compose.yml` — Orkestrasi container `db` (MySQL), `phpmyadmin`, dan `bot` (Node.js)
 - `.env` & `.env.example` — Konfigurasi token bot dan kredensial database
-- `db/init.sql` — Skema `db_kafe`, 3 trigger otomatis, dan seed data 30 menu
+- `db/init.sql` — Skema `db_kafe` (`menu`, `pesanan`, `detail_pesanan`, `log_perubahan`), view `v_audit_log`, 5 trigger (`BEFORE`/`AFTER` `INSERT`/`UPDATE` & `AFTER DELETE`), serta seed data 30 menu
 - `bot/` — Source code bot Telegram (`index.js`, `package.json`, `Dockerfile`)
 
 ## Cara Menjalankan
@@ -58,6 +58,7 @@ Secara default `BIND_IP=127.0.0.1` membatasi port `8080` dan `3306` hanya ke loc
 - `/beli [id_menu] [jumlah]` — Tambah pesanan (memicu Trigger `INSERT`)
 - `/ubah [id_detail] [jumlah_baru]` — Ubah jumlah item (memicu Trigger `UPDATE`)
 - `/hapus [id_detail]` — Hapus item pesanan (memicu Trigger `DELETE`)
+- `/log` — Melihat 10 riwayat log perubahan terakhir dari `log_perubahan`
 
 ## Menghentikan / Reset Database
 

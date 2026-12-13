@@ -10,13 +10,14 @@ if (!process.env.BOT_TOKEN || process.env.BOT_TOKEN === 'ISI_TOKEN_BOT_TELEGRAM_
 // Inisialisasi Bot Telegram (Polling)
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
 
-// Konfigurasi Koneksi Database
+// Konfigurasi Koneksi Database MySQL
 const pool = mysql.createPool({
     host: process.env.DB_HOST || 'db',
     port: Number(process.env.DB_PORT) || 3306,
     user: process.env.DB_USER,
     password: process.env.DB_PASSWORD,
     database: process.env.DB_NAME || 'db_kafe',
+    charset: 'utf8mb4',
     // Dibutuhkan oleh mysql2 untuk plugin auth default MySQL 8 (caching_sha2_password) di jaringan internal Docker
     allowPublicKeyRetrieval: true,
     waitForConnections: true,
@@ -24,7 +25,7 @@ const pool = mysql.createPool({
     queueLimit: 0
 });
 
-// Cek koneksi database saat aplikasi berjalan
+// Cek koneksi database saat aplikasi pertama kali dijalankan
 (async () => {
     try {
         const connection = await pool.getConnection();
@@ -35,51 +36,54 @@ const pool = mysql.createPool({
     }
 })();
 
+// Fungsi penghubung untuk mengambil output teks interaktif dari tabel log_perubahan (hasil Trigger MySQL)
+async function ambilPesanTrigger(chatId) {
+    const [logs] = await pool.query(
+        'SELECT pesan_bot FROM log_perubahan WHERE chat_id = ? ORDER BY id_log DESC LIMIT 1',
+        [chatId]
+    );
+    return logs.length > 0 ? logs[0].pesan_bot : 'Perintah berhasil dieksekusi.';
+}
+
 // ==========================================
 // 0. /start & /help (Panduan Perintah)
 // ==========================================
 bot.onText(/\/(start|help)/, (msg) => {
-    const chatId = msg.chat.id;
     const panduan = `
 Selamat datang di Bot Kafe!
-Gunakan perintah berikut untuk memesan:
+Setiap transaksi memicu Trigger MySQL dan dicatat ke tabel audit \`log_perubahan\`:
 
-1. \`/menu\` - Melihat daftar 30 menu kafe
-2. \`/pesanan\` - Mengecek daftar pesanan aktif Anda
-3. \`/beli [id_menu] [jumlah]\` - Membuat/menambah pesanan baru
-   Contoh: \`/beli 1 2\` (Beli menu ID 1 sebanyak 2 porsi)
-4. \`/ubah [id_detail] [jumlah_baru]\` - Mengubah jumlah item pesanan
-   Contoh: \`/ubah 5 3\` (Ubah item detail ID 5 menjadi 3 porsi)
-5. \`/hapus [id_detail]\` - Menghapus item dari pesanan
-   Contoh: \`/hapus 5\`
+1. \`/menu\` - Lihat daftar menu & stok terkini
+2. \`/pesanan\` - Cek rincian pesanan aktif
+3. \`/beli [id_menu] [jumlah]\` - Tambah pesanan (Trigger INSERT)
+4. \`/ubah [id_detail] [jumlah_baru]\` - Ubah jumlah item (Trigger UPDATE)
+5. \`/hapus [id_detail]\` - Hapus item pesanan (Trigger DELETE)
+6. \`/log\` - Lihat riwayat log perubahan database
     `;
-    bot.sendMessage(chatId, panduan, { parse_mode: 'Markdown' });
+    bot.sendMessage(msg.chat.id, panduan, { parse_mode: 'Markdown' });
 });
 
 // ==========================================
 // 1. /menu (Melihat Daftar Menu)
 // ==========================================
 bot.onText(/\/menu/, async (msg) => {
-    const chatId = msg.chat.id;
     try {
         const [rows] = await pool.query('SELECT * FROM menu ORDER BY kategori, id_menu');
-
         let teks = 'DAFTAR MENU KAFE\n';
-        let kategoriSaatIni = '';
+        let kategori = '';
 
         rows.forEach((item) => {
-            if (item.kategori !== kategoriSaatIni) {
-                kategoriSaatIni = item.kategori;
-                teks += `\n*--- ${kategoriSaatIni.toUpperCase()} ---*\n`;
+            if (item.kategori !== kategori) {
+                kategori = item.kategori;
+                teks += `\n*--- ${kategori.toUpperCase()} ---*\n`;
             }
             teks += `[${item.id_menu}] ${item.nama_menu} - Rp${item.harga.toLocaleString('id-ID')} (Stok: ${item.stok})\n`;
         });
 
-        teks += '\nKetik `/beli [ID] [Jumlah]` untuk memesan.';
-        bot.sendMessage(chatId, teks, { parse_mode: 'Markdown' });
+        teks += '\nKetik /beli [ID] [Jumlah] untuk memesan.';
+        bot.sendMessage(msg.chat.id, teks, { parse_mode: 'Markdown' });
     } catch (err) {
-        console.error(err);
-        bot.sendMessage(chatId, 'Terjadi kesalahan saat mengambil daftar menu.');
+        bot.sendMessage(msg.chat.id, `❌ Error Database: ${err.sqlMessage || err.message}`);
     }
 });
 
@@ -87,21 +91,17 @@ bot.onText(/\/menu/, async (msg) => {
 // 2. /pesanan (Mengecek Daftar Pesanan Aktif)
 // ==========================================
 bot.onText(/\/pesanan/, async (msg) => {
-    const chatId = msg.chat.id;
     try {
-        // Cari pesanan aktif milik user ini
         const [pesananRows] = await pool.query(
             'SELECT * FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
-            [chatId]
+            [msg.chat.id]
         );
 
         if (pesananRows.length === 0) {
-            return bot.sendMessage(chatId, 'Anda belum memiliki pesanan aktif. Ketik `/menu` untuk mulai memesan.', { parse_mode: 'Markdown' });
+            return bot.sendMessage(msg.chat.id, 'Belum ada pesanan aktif. Ketik /menu untuk mulai memesan.', { parse_mode: 'Markdown' });
         }
 
         const pesanan = pesananRows[0];
-
-        // Ambil rincian item pesanan
         const [detailRows] = await pool.query(`
             SELECT dp.id_detail, m.nama_menu, dp.jumlah, dp.subtotal 
             FROM detail_pesanan dp
@@ -110,188 +110,161 @@ bot.onText(/\/pesanan/, async (msg) => {
         `, [pesanan.id_pesanan]);
 
         if (detailRows.length === 0) {
-            return bot.sendMessage(chatId, `Pesanan #${pesanan.id_pesanan} masih kosong (Rp0).`);
+            return bot.sendMessage(msg.chat.id, `Pesanan #${pesanan.id_pesanan} masih kosong (Rp0).`);
         }
 
         let teks = `*PESANAN AKTIF (#${pesanan.id_pesanan})*\n`;
         teks += `Pemesan: ${pesanan.nama_pemesan}\n\n`;
 
         detailRows.forEach((item) => {
-            teks += `• *ID Detail: ${item.id_detail}* | ${item.nama_menu} (${item.jumlah}x) = Rp${item.subtotal.toLocaleString('id-ID')}\n`;
+            teks += `• ID Detail *${item.id_detail}* | ${item.nama_menu} (${item.jumlah}x) = Rp${item.subtotal.toLocaleString('id-ID')}\n`;
         });
 
-        teks += `\n*Total Harga: Rp${pesanan.total_harga.toLocaleString('id-ID')}*`;
-        teks += `\n\n_Gunakan ID Detail di atas untuk /ubah atau /hapus item._`;
+        teks += `\n*Total Tagihan: Rp${pesanan.total_harga.toLocaleString('id-ID')}*`;
+        teks += `\n\n_Gunakan ID Detail di atas untuk /ubah atau /hapus._`;
 
-        bot.sendMessage(chatId, teks, { parse_mode: 'Markdown' });
+        bot.sendMessage(msg.chat.id, teks, { parse_mode: 'Markdown' });
     } catch (err) {
-        console.error(err);
-        bot.sendMessage(chatId, 'Gagal mengecek pesanan aktif.');
+        bot.sendMessage(msg.chat.id, `❌ Error Database: ${err.sqlMessage || err.message}`);
     }
 });
 
 // ==========================================
-// 3. /beli (Trigger INSERT)
+// 3. /beli -> Menjalankan Trigger INSERT
 // ==========================================
 bot.onText(/\/beli(?:\s+(\d+)\s+(\d+))?/, async (msg, match) => {
     const chatId = msg.chat.id;
-    const namaPemesan = msg.from.first_name || 'Pelanggan';
-
     if (!match[1] || !match[2]) {
-        return bot.sendMessage(chatId, 'Format salah. Gunakan: `/beli [id_menu] [jumlah]`\nContoh: `/beli 1 2`', { parse_mode: 'Markdown' });
+        return bot.sendMessage(chatId, 'Format salah. Gunakan: /beli [id_menu] [jumlah]\nContoh: /beli 1 2', { parse_mode: 'Markdown' });
     }
 
+    const namaPemesan = msg.from.first_name || 'Pelanggan';
     const idMenu = parseInt(match[1], 10);
     const jumlah = parseInt(match[2], 10);
 
-    if (jumlah <= 0) {
-        return bot.sendMessage(chatId, 'Jumlah pesanan minimal 1.');
-    }
-
     try {
-        // Cek ketersediaan menu dan stok
-        const [menuRows] = await pool.query('SELECT * FROM menu WHERE id_menu = ?', [idMenu]);
-        if (menuRows.length === 0) {
-            return bot.sendMessage(chatId, `Menu dengan ID ${idMenu} tidak ditemukan.`);
-        }
-
-        const menu = menuRows[0];
-        if (menu.stok < jumlah) {
-            return bot.sendMessage(chatId, `Stok *${menu.nama_menu}* tidak mencukupi (Sisa stok: ${menu.stok}).`, { parse_mode: 'Markdown' });
-        }
-
-        // Cek apakah user sudah punya pesanan aktif; jika belum, buat baru
         const [pesananRows] = await pool.query(
-            'SELECT * FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
+            'SELECT id_pesanan FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
             [chatId]
         );
 
         let idPesanan;
         if (pesananRows.length === 0) {
-            const [insertPesanan] = await pool.query(
-                'INSERT INTO pesanan (chat_id, nama_pemesan, total_harga, status) VALUES (?, ?, 0, "Aktif")',
+            const [res] = await pool.query(
+                'INSERT INTO pesanan (chat_id, nama_pemesan) VALUES (?, ?)',
                 [chatId, namaPemesan]
             );
-            idPesanan = insertPesanan.insertId;
+            idPesanan = res.insertId;
         } else {
             idPesanan = pesananRows[0].id_pesanan;
         }
 
-        // INSERT ke detail_pesanan -> Otomatis menjalankan Trigger INSERT di MySQL
-        const subtotal = menu.harga * jumlah;
+        // Eksekusi INSERT -> Validasi stok, hitung subtotal, update total, & audit log ditangani penuh oleh Trigger
         await pool.query(
-            'INSERT INTO detail_pesanan (id_pesanan, id_menu, jumlah, subtotal) VALUES (?, ?, ?, ?)',
-            [idPesanan, idMenu, jumlah, subtotal]
+            'INSERT INTO detail_pesanan (id_pesanan, id_menu, jumlah) VALUES (?, ?, ?)',
+            [idPesanan, idMenu, jumlah]
         );
 
-        bot.sendMessage(
-            chatId,
-            `Berhasil menambahkan *${menu.nama_menu}* (${jumlah}x) senilai Rp${subtotal.toLocaleString('id-ID')}.\nKetik \`/pesanan\` untuk melihat total terkini.`,
-            { parse_mode: 'Markdown' }
-        );
+        // Kirim balasan interaktif hasil dari Trigger MySQL
+        const balasanTrigger = await ambilPesanTrigger(chatId);
+        bot.sendMessage(chatId, balasanTrigger, { parse_mode: 'Markdown' });
     } catch (err) {
-        console.error(err);
-        bot.sendMessage(chatId, 'Gagal memproses pembelian.');
+        bot.sendMessage(chatId, `❌ *Gagal (Ditolak Trigger):*\n${err.sqlMessage || err.message}`, { parse_mode: 'Markdown' });
     }
 });
 
 // ==========================================
-// 4. /ubah (Trigger UPDATE)
+// 4. /ubah -> Menjalankan Trigger UPDATE
 // ==========================================
 bot.onText(/\/ubah(?:\s+(\d+)\s+(\d+))?/, async (msg, match) => {
     const chatId = msg.chat.id;
-
     if (!match[1] || !match[2]) {
-        return bot.sendMessage(chatId, 'Format salah. Gunakan: `/ubah [id_detail] [jumlah_baru]`\nContoh: `/ubah 3 5`', { parse_mode: 'Markdown' });
+        return bot.sendMessage(chatId, 'Format salah. Gunakan: /ubah [id_detail] [jumlah_baru]\nContoh: /ubah 1 3', { parse_mode: 'Markdown' });
     }
 
     const idDetail = parseInt(match[1], 10);
     const jumlahBaru = parseInt(match[2], 10);
 
-    if (jumlahBaru <= 0) {
-        return bot.sendMessage(chatId, 'Jumlah baru minimal 1. Gunakan `/hapus [id_detail]` jika ingin menghapus item.', { parse_mode: 'Markdown' });
-    }
-
     try {
-        // Validasi kepemilikan item pesanan & ambil harga satuan + stok
-        const [rows] = await pool.query(`
-            SELECT dp.id_detail, dp.jumlah AS jumlah_lama, m.nama_menu, m.harga, m.stok
-            FROM detail_pesanan dp
+        // Eksekusi UPDATE -> Validasi stok, subtotal baru, selisih total, & audit log ditangani penuh oleh Trigger
+        const [result] = await pool.query(`
+            UPDATE detail_pesanan dp
             JOIN pesanan p ON dp.id_pesanan = p.id_pesanan
-            JOIN menu m ON dp.id_menu = m.id_menu
+            SET dp.jumlah = ?
             WHERE dp.id_detail = ? AND p.chat_id = ? AND p.status = "Aktif"
-        `, [idDetail, chatId]);
+        `, [jumlahBaru, idDetail, chatId]);
 
-        if (rows.length === 0) {
-            return bot.sendMessage(chatId, `Item dengan ID Detail ${idDetail} tidak ditemukan pada pesanan aktif Anda.`);
+        if (result.affectedRows === 0) {
+            return bot.sendMessage(chatId, `ID Detail *${idDetail}* tidak ditemukan pada pesanan aktif Anda.`, { parse_mode: 'Markdown' });
         }
 
-        const item = rows[0];
-        const selisihJumlah = jumlahBaru - item.jumlah_lama;
-
-        if (item.stok < selisihJumlah) {
-            return bot.sendMessage(chatId, `Stok *${item.nama_menu}* tidak cukup untuk penambahan tersebut (Sisa stok: ${item.stok}).`, { parse_mode: 'Markdown' });
-        }
-
-        // UPDATE detail_pesanan -> Otomatis menjalankan Trigger UPDATE di MySQL
-        const subtotalBaru = item.harga * jumlahBaru;
-        await pool.query(
-            'UPDATE detail_pesanan SET jumlah = ?, subtotal = ? WHERE id_detail = ?',
-            [jumlahBaru, subtotalBaru, idDetail]
-        );
-
-        bot.sendMessage(
-            chatId,
-            `Berhasil mengubah *${item.nama_menu}* menjadi *${jumlahBaru}x* (Subtotal: Rp${subtotalBaru.toLocaleString('id-ID')}).`,
-            { parse_mode: 'Markdown' }
-        );
+        // Kirim balasan interaktif hasil dari Trigger MySQL
+        const balasanTrigger = await ambilPesanTrigger(chatId);
+        bot.sendMessage(chatId, balasanTrigger, { parse_mode: 'Markdown' });
     } catch (err) {
-        console.error(err);
-        bot.sendMessage(chatId, 'Gagal mengubah jumlah item pesanan.');
+        bot.sendMessage(chatId, `❌ *Gagal (Ditolak Trigger):*\n${err.sqlMessage || err.message}`, { parse_mode: 'Markdown' });
     }
 });
 
 // ==========================================
-// 5. /hapus (Trigger DELETE)
+// 5. /hapus -> Menjalankan Trigger DELETE
 // ==========================================
 bot.onText(/\/hapus(?:\s+(\d+))?/, async (msg, match) => {
     const chatId = msg.chat.id;
-
     if (!match[1]) {
-        return bot.sendMessage(chatId, 'Format salah. Gunakan: `/hapus [id_detail]`\nContoh: `/hapus 3`', { parse_mode: 'Markdown' });
+        return bot.sendMessage(chatId, 'Format salah. Gunakan: /hapus [id_detail]\nContoh: /hapus 1', { parse_mode: 'Markdown' });
     }
 
     const idDetail = parseInt(match[1], 10);
 
     try {
-        // Pastikan item tersebut milik user yang sedang aktif memesan
-        const [rows] = await pool.query(`
-            SELECT dp.id_detail, m.nama_menu
-            FROM detail_pesanan dp
+        // Eksekusi DELETE -> Pengurangan total, pengembalian stok, & audit log ditangani penuh oleh Trigger
+        const [result] = await pool.query(`
+            DELETE dp FROM detail_pesanan dp
             JOIN pesanan p ON dp.id_pesanan = p.id_pesanan
-            JOIN menu m ON dp.id_menu = m.id_menu
             WHERE dp.id_detail = ? AND p.chat_id = ? AND p.status = "Aktif"
         `, [idDetail, chatId]);
 
-        if (rows.length === 0) {
-            return bot.sendMessage(chatId, `Item dengan ID Detail ${idDetail} tidak ditemukan pada pesanan aktif Anda.`);
+        if (result.affectedRows === 0) {
+            return bot.sendMessage(chatId, `ID Detail *${idDetail}* tidak ditemukan pada pesanan aktif Anda.`, { parse_mode: 'Markdown' });
         }
 
-        // DELETE dari detail_pesanan -> Otomatis menjalankan Trigger DELETE di MySQL
-        await pool.query('DELETE FROM detail_pesanan WHERE id_detail = ?', [idDetail]);
-
-        bot.sendMessage(
-            chatId,
-            `Item *${rows[0].nama_menu}* berhasil dihapus dari pesanan Anda.`,
-            { parse_mode: 'Markdown' }
-        );
+        // Kirim balasan interaktif hasil dari Trigger MySQL
+        const balasanTrigger = await ambilPesanTrigger(chatId);
+        bot.sendMessage(chatId, balasanTrigger, { parse_mode: 'Markdown' });
     } catch (err) {
-        console.error(err);
-        bot.sendMessage(chatId, 'Gagal menghapus item pesanan.');
+        bot.sendMessage(chatId, `❌ *Gagal (Ditolak Trigger):*\n${err.sqlMessage || err.message}`, { parse_mode: 'Markdown' });
     }
 });
 
-console.log('Bot Telegram Kafe sedang berjalan...');
+// ==========================================
+// 6. /log -> Menampilkan Riwayat Audit Log Perubahan
+// ==========================================
+bot.onText(/\/log/, async (msg) => {
+    const chatId = msg.chat.id;
+    try {
+        const [logs] = await pool.query(
+            'SELECT id_log, aksi, keterangan, waktu_perubahan FROM log_perubahan WHERE chat_id = ? ORDER BY id_log DESC LIMIT 10',
+            [chatId]
+        );
+
+        if (logs.length === 0) {
+            return bot.sendMessage(chatId, 'Belum ada riwayat perubahan yang tercatat di log.');
+        }
+
+        let teks = '📜 RIWAYAT LOG PERUBAHAN (10 TERAKHIR)\n\n';
+        logs.forEach((log) => {
+            const waktu = new Date(log.waktu_perubahan).toLocaleTimeString('id-ID');
+            teks += `*[#${log.id_log} | ${log.aksi}]* (${waktu})\n${log.keterangan}\n\n`;
+        });
+
+        bot.sendMessage(chatId, teks, { parse_mode: 'Markdown' });
+    } catch (err) {
+        bot.sendMessage(chatId, `❌ Error mengambil log: ${err.sqlMessage || err.message}`);
+    }
+});
+
+console.log('Bot Telegram Kafe (Connector Mode + Audit Log) sedang berjalan...');
 
 const shutdown = async () => {
     console.log('Menghentikan bot dan menutup koneksi database...');
