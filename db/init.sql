@@ -1,5 +1,11 @@
-CREATE DATABASE IF NOT EXISTS db_kafe;
+CREATE DATABASE IF NOT EXISTS db_kafe
+    CHARACTER SET = utf8mb4
+    COLLATE = utf8mb4_unicode_ci;
+
 USE db_kafe;
+
+SET NAMES utf8mb4;
+SET CHARACTER SET utf8mb4;
 
 -- ==========================================
 -- BERSIHKAN TABEL, VIEW, & TRIGGER LAMA
@@ -25,7 +31,7 @@ CREATE TABLE menu (
     kategori ENUM('Makanan', 'Minuman', 'Snack') NOT NULL,
     harga INT NOT NULL,
     stok INT NOT NULL DEFAULT 50
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ==========================================
 -- 2. TABEL PESANAN (Header Transaksi)
@@ -37,7 +43,7 @@ CREATE TABLE pesanan (
     total_harga INT NOT NULL DEFAULT 0,
     status ENUM('Aktif', 'Selesai') DEFAULT 'Aktif',
     waktu_pesan TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ==========================================
 -- 3. TABEL DETAIL PESANAN (Item yang Dibeli)
@@ -50,7 +56,7 @@ CREATE TABLE detail_pesanan (
     subtotal INT NOT NULL DEFAULT 0,
     FOREIGN KEY (id_pesanan) REFERENCES pesanan(id_pesanan) ON DELETE CASCADE,
     FOREIGN KEY (id_menu) REFERENCES menu(id_menu)
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ==========================================
 -- 4. TABEL LOG PERUBAHAN (Audit Log + Pesan Interaktif Bot)
@@ -70,7 +76,7 @@ CREATE TABLE log_perubahan (
     keterangan TEXT NOT NULL,
     pesan_bot TEXT NOT NULL,
     waktu_perubahan TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ==========================================
 -- 5. VIEW AUDIT LOG (Untuk Cek Riwayat di SQL)
@@ -145,7 +151,7 @@ BEGIN
 
     SET v_ket = CONCAT('Menambah item ', v_nama_menu, ' (', NEW.jumlah, 'x). Stok: ', v_stok_lama, ' -> ', v_stok_baru, '. Total: Rp', FORMAT(v_total_lama, 0), ' -> Rp', FORMAT(v_total_baru, 0));
     SET v_pesan = CONCAT(
-        '✅ [TRIGGER INSERT BERHASIL]\n',
+        '✅ TRIGGER INSERT BERHASIL\n',
         '• Menu: ', v_nama_menu, ' (', NEW.jumlah, 'x)\n',
         '• Subtotal: Rp', FORMAT(NEW.subtotal, 0), '\n',
         '• Update Stok: ', v_stok_lama, ' ➡️ ', v_stok_baru, '\n',
@@ -212,7 +218,7 @@ BEGIN
 
     SET v_ket = CONCAT('Mengubah ', v_nama_menu, ' dari ', OLD.jumlah, 'x -> ', NEW.jumlah, 'x. Stok: ', v_stok_lama, ' -> ', v_stok_baru, '. Total: Rp', FORMAT(v_total_lama, 0), ' -> Rp', FORMAT(v_total_baru, 0));
     SET v_pesan = CONCAT(
-        '🔄 [TRIGGER UPDATE BERHASIL]\n',
+        '🔄 TRIGGER UPDATE BERHASIL\n',
         '• Menu: ', v_nama_menu, '\n',
         '• Perubahan Porsi: ', OLD.jumlah, 'x ➡️ ', NEW.jumlah, 'x\n',
         '• Subtotal Baru: Rp', FORMAT(NEW.subtotal, 0), '\n',
@@ -256,7 +262,7 @@ BEGIN
 
     SET v_ket = CONCAT('Menghapus ', v_nama_menu, ' (', OLD.jumlah, 'x). Stok kembali: ', v_stok_lama, ' -> ', v_stok_baru, '. Total: Rp', FORMAT(v_total_lama, 0), ' -> Rp', FORMAT(v_total_baru, 0));
     SET v_pesan = CONCAT(
-        '🗑️ [TRIGGER DELETE BERHASIL]\n',
+        '🗑️ TRIGGER DELETE BERHASIL\n',
         '• Menu Dihapus: ', v_nama_menu, ' (', OLD.jumlah, 'x)\n',
         '• Pengembalian Stok: ', v_stok_lama, ' ➡️ ', v_stok_baru, '\n',
         '• Total Tagihan: Rp', FORMAT(v_total_lama, 0), ' ➡️ Rp', FORMAT(v_total_baru, 0), ''
