@@ -10,6 +10,10 @@ if (!process.env.BOT_TOKEN || process.env.BOT_TOKEN === 'ISI_TOKEN_BOT_TELEGRAM_
 // Inisialisasi Bot Telegram (Polling)
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
 
+// Penyimpanan status input interaktif per chatId
+// Contoh nilai: { step: 'WAIT_BELI' } | { step: 'WAIT_UBAH' } | { step: 'WAIT_HAPUS' } | { step: 'WAIT_SEARCH' }
+const userState = new Map();
+
 // Konfigurasi Koneksi Database MySQL
 const pool = mysql.createPool({
     host: process.env.DB_HOST || 'db',
@@ -56,7 +60,9 @@ async function ambilPesanTrigger(chatId) {
     return logs.length > 0 ? logs[0].pesan_bot : 'Perintah berhasil dieksekusi.';
 }
 
-// Helper menampilkan daftar menu kafe
+// ==========================================
+// FUNGSI INTI PROSES DATABASE
+// ==========================================
 async function tampilkanDaftarMenu(chatId) {
     const [rows] = await pool.query('SELECT * FROM menu ORDER BY kategori, id_menu');
     let teks = 'DAFTAR MENU KAFE\n';
@@ -70,14 +76,136 @@ async function tampilkanDaftarMenu(chatId) {
         teks += `[${item.id_menu}] ${item.nama_menu} - Rp${item.harga.toLocaleString('id-ID')} (Stok: ${item.stok})\n`;
     });
 
-    teks += '\nKetik /beli [ID] [Jumlah] untuk memesan.';
+    teks += '\nTekan tombol ➕ BELI atau ketik /beli [ID] [Jumlah] untuk memesan.';
     await kirimPesanAman(chatId, teks);
 }
 
+async function cariMenu(chatId, keyword) {
+    const pola = `%${keyword.trim()}%`;
+    const [rows] = await pool.query(
+        'SELECT * FROM menu WHERE nama_menu LIKE ? OR kategori LIKE ? ORDER BY kategori, id_menu',
+        [pola, pola]
+    );
+
+    if (rows.length === 0) {
+        return kirimPesanAman(chatId, `Menu dengan kata kunci *"${keyword}"* tidak ditemukan.`);
+    }
+
+    let teks = `*HASIL PENCARIAN: "${keyword}"*\n\n`;
+    rows.forEach((item) => {
+        teks += `• [${item.id_menu}] ${item.nama_menu} (${item.kategori}) - Rp${item.harga.toLocaleString('id-ID')} | Stok: ${item.stok}\n`;
+    });
+
+    await kirimPesanAman(chatId, teks);
+}
+
+async function ambilRingkasanPesananAktif(chatId) {
+    const [pesananRows] = await pool.query(
+        'SELECT * FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
+        [chatId]
+    );
+
+    if (pesananRows.length === 0) {
+        return { ada: false, teks: 'Belum ada pesanan aktif. Pilih ➕ BELI atau ketik /beli [id_menu] [jumlah].' };
+    }
+
+    const pesanan = pesananRows[0];
+    const [detailRows] = await pool.query(`
+        SELECT dp.id_detail, m.nama_menu, dp.jumlah, dp.subtotal 
+        FROM detail_pesanan dp
+        JOIN menu m ON dp.id_menu = m.id_menu
+        WHERE dp.id_pesanan = ?
+    `, [pesanan.id_pesanan]);
+
+    if (detailRows.length === 0) {
+        return { ada: false, teks: `Pesanan #${pesanan.id_pesanan} masih kosong (Rp0).` };
+    }
+
+    let teks = `*PESANAN AKTIF (#${pesanan.id_pesanan})*\n`;
+    teks += `Pemesan: ${pesanan.nama_pemesan}\n\n`;
+
+    detailRows.forEach((item) => {
+        teks += `• ID Detail *${item.id_detail}* | ${item.nama_menu} (${item.jumlah}x) = Rp${item.subtotal.toLocaleString('id-ID')}\n`;
+    });
+
+    teks += `\n*Total Tagihan: Rp${pesanan.total_harga.toLocaleString('id-ID')}*`;
+    return { ada: true, teks };
+}
+
+async function prosesBeli(chatId, namaPemesan, idMenu, jumlah) {
+    const [pesananRows] = await pool.query(
+        'SELECT id_pesanan FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
+        [chatId]
+    );
+
+    let idPesanan;
+    if (pesananRows.length === 0) {
+        const [res] = await pool.query(
+            'INSERT INTO pesanan (chat_id, nama_pemesan) VALUES (?, ?)',
+            [chatId, namaPemesan || 'Pelanggan']
+        );
+        idPesanan = res.insertId;
+    } else {
+        idPesanan = pesananRows[0].id_pesanan;
+    }
+
+    await pool.query(
+        'INSERT INTO detail_pesanan (id_pesanan, id_menu, jumlah) VALUES (?, ?, ?)',
+        [idPesanan, idMenu, jumlah]
+    );
+
+    const balasanTrigger = await ambilPesanTrigger(chatId);
+    await kirimPesanAman(chatId, balasanTrigger);
+}
+
+async function prosesUbah(chatId, idDetail, jumlahBaru) {
+    const [cek] = await pool.query(`
+        SELECT dp.id_detail, dp.id_pesanan
+        FROM detail_pesanan dp
+        JOIN pesanan p ON dp.id_pesanan = p.id_pesanan
+        WHERE dp.id_detail = ? AND p.chat_id = ? AND p.status = "Aktif"
+    `, [idDetail, chatId]);
+
+    if (cek.length === 0) {
+        return kirimPesanAman(chatId, `ID Detail *${idDetail}* tidak ditemukan pada pesanan aktif Anda.`);
+    }
+
+    await pool.query(
+        'UPDATE detail_pesanan SET jumlah = ? WHERE id_detail = ? AND id_pesanan = ?',
+        [jumlahBaru, idDetail, cek[0].id_pesanan]
+    );
+
+    const balasanTrigger = await ambilPesanTrigger(chatId);
+    await kirimPesanAman(chatId, balasanTrigger);
+}
+
+async function prosesHapus(chatId, idDetail) {
+    const [cek] = await pool.query(`
+        SELECT dp.id_detail, dp.id_pesanan
+        FROM detail_pesanan dp
+        JOIN pesanan p ON dp.id_pesanan = p.id_pesanan
+        WHERE dp.id_detail = ? AND p.chat_id = ? AND p.status = "Aktif"
+    `, [idDetail, chatId]);
+
+    if (cek.length === 0) {
+        return kirimPesanAman(chatId, `ID Detail *${idDetail}* tidak ditemukan pada pesanan aktif Anda.`);
+    }
+
+    await pool.query(
+        'DELETE FROM detail_pesanan WHERE id_detail = ? AND id_pesanan = ?',
+        [idDetail, cek[0].id_pesanan]
+    );
+
+    const balasanTrigger = await ambilPesanTrigger(chatId);
+    await kirimPesanAman(chatId, balasanTrigger);
+}
+
 // ==========================================
-// TAMPILAN TOMBOL UTAMA & FITUR LANJUTAN
+// TAMPILAN TOMBOL UTAMA
 // ==========================================
 async function kirimMenuUtama(chatId) {
+    userState.delete(chatId);
+
     const teks = [
         'MYSQL MANAGEMENT SYSTEM - DB KAFE',
         '',
@@ -90,18 +218,15 @@ async function kirimMenuUtama(chatId) {
         reply_markup: {
             inline_keyboard: [
                 [
-                    { text: '📋 SELECT', callback_data: 'op_select' },
-                    { text: '➕ INSERT', callback_data: 'op_insert' }
+                    { text: '📋 MENU', callback_data: 'op_menu' },
+                    { text: '➕ BELI', callback_data: 'op_beli' }
                 ],
                 [
-                    { text: '✏️ UPDATE', callback_data: 'op_update' },
-                    { text: '🗑️ DELETE', callback_data: 'op_delete' }
+                    { text: '✏️ UBAH', callback_data: 'op_ubah' },
+                    { text: '🗑️ HAPUS', callback_data: 'op_hapus' }
                 ],
                 [
                     { text: '🔍 SEARCH', callback_data: 'op_search' }
-                ],
-                [
-                    { text: '⚙️ FITUR LANJUTAN', callback_data: 'op_fitur' }
                 ],
                 [
                     { text: '🛠️ STATUS DB', callback_data: 'op_status_db' },
@@ -112,50 +237,19 @@ async function kirimMenuUtama(chatId) {
     });
 }
 
-async function kirimMenuFitur(chatId) {
-    const teks = [
-        'MENU FITUR LANJUTAN DATABASE',
-        'Pilih fitur:'
-    ].join('\n');
-
-    await kirimPesanAman(chatId, teks, {
-        parse_mode: 'Markdown',
-        reply_markup: {
-            inline_keyboard: [
-                [
-                    { text: '⚙️ Daftar Trigger', callback_data: 'fitur_triggers' },
-                    { text: '🧪 Uji 5 Trigger', callback_data: 'fitur_uji_trigger' }
-                ],
-                [
-                    { text: '📜 Riwayat Log', callback_data: 'fitur_log' },
-                    { text: '📊 Views (v_audit_log)', callback_data: 'fitur_views' }
-                ],
-                [
-                    { text: '🧾 Pesanan Aktif', callback_data: 'fitur_pesanan' },
-                    { text: '✅ Selesaikan Pesanan', callback_data: 'fitur_selesai' }
-                ],
-                [
-                    { text: '⬅️ Kembali ke Menu Utama', callback_data: 'op_menu_utama' }
-                ]
-            ]
-        }
-    });
-}
-
 // ==========================================
-// 0. /start, /help, /menu, & /fitur
+// HANDLER COMMANDS
 // ==========================================
 bot.onText(/^\/(start|help|menu)(?:@\w+)?$/, async (msg) => {
     await kirimMenuUtama(msg.chat.id);
 });
 
-bot.onText(/^\/fitur(?:@\w+)?$/, async (msg) => {
-    await kirimMenuFitur(msg.chat.id);
+bot.onText(/^\/batal(?:@\w+)?$/, async (msg) => {
+    userState.delete(msg.chat.id);
+    await kirimPesanAman(msg.chat.id, 'Input dibatalkan. Kembali ke menu utama.');
+    await kirimMenuUtama(msg.chat.id);
 });
 
-// ==========================================
-// 1. /katalog (Lihat Daftar Menu Teks Langsung)
-// ==========================================
 bot.onText(/^\/katalog(?:@\w+)?$/, async (msg) => {
     try {
         await tampilkanDaftarMenu(msg.chat.id);
@@ -164,260 +258,129 @@ bot.onText(/^\/katalog(?:@\w+)?$/, async (msg) => {
     }
 });
 
-// ==========================================
-// 2. /cari [kata_kunci] (Operasi SEARCH)
-// ==========================================
 bot.onText(/^\/cari(?:@\w+)?(?:\s+(.+))?$/, async (msg, match) => {
     const chatId = msg.chat.id;
     const keyword = match[1] ? match[1].trim() : '';
-
     if (!keyword) {
-        return kirimPesanAman(chatId, 'Format salah. Gunakan: /cari [kata_kunci]\nContoh: /cari kopi atau /cari Makanan');
+        userState.set(chatId, { step: 'WAIT_SEARCH' });
+        return kirimPesanAman(chatId, 'Silakan ketik kata kunci menu yang ingin dicari (contoh: kopi atau Makanan). Ketik /batal untuk membatalkan.');
     }
-
     try {
-        const pola = `%${keyword}%`;
-        const [rows] = await pool.query(
-            'SELECT * FROM menu WHERE nama_menu LIKE ? OR kategori LIKE ? ORDER BY kategori, id_menu',
-            [pola, pola]
-        );
-
-        if (rows.length === 0) {
-            return kirimPesanAman(chatId, `Menu dengan kata kunci *"${keyword}"* tidak ditemukan.`);
-        }
-
-        let teks = `*HASIL PENCARIAN: "${keyword}"*\n\n`;
-        rows.forEach((item) => {
-            teks += `• [${item.id_menu}] ${item.nama_menu} (${item.kategori}) - Rp${item.harga.toLocaleString('id-ID')} | Stok: ${item.stok}\n`;
-        });
-
-        await kirimPesanAman(chatId, teks);
+        await cariMenu(chatId, keyword);
     } catch (err) {
         await kirimPesanAman(chatId, `❌ Error Database: ${err.sqlMessage || err.message}`, {});
     }
 });
 
-// ==========================================
-// 3. /pesanan (Mengecek Daftar Pesanan Aktif)
-// ==========================================
-async function tampilkanPesananAktif(chatId) {
-    const [pesananRows] = await pool.query(
-        'SELECT * FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
-        [chatId]
-    );
-
-    if (pesananRows.length === 0) {
-        return kirimPesanAman(chatId, 'Belum ada pesanan aktif. Ketik /beli [id_menu] [jumlah] untuk mulai memesan.');
-    }
-
-    const pesanan = pesananRows[0];
-    const [detailRows] = await pool.query(`
-        SELECT dp.id_detail, m.nama_menu, dp.jumlah, dp.subtotal 
-        FROM detail_pesanan dp
-        JOIN menu m ON dp.id_menu = m.id_menu
-        WHERE dp.id_pesanan = ?
-    `, [pesanan.id_pesanan]);
-
-    if (detailRows.length === 0) {
-        return kirimPesanAman(chatId, `Pesanan #${pesanan.id_pesanan} masih kosong (Rp0).`, {});
-    }
-
-    let teks = `*PESANAN AKTIF (#${pesanan.id_pesanan})*\n`;
-    teks += `Pemesan: ${pesanan.nama_pemesan}\n\n`;
-
-    detailRows.forEach((item) => {
-        teks += `• ID Detail *${item.id_detail}* | ${item.nama_menu} (${item.jumlah}x) = Rp${item.subtotal.toLocaleString('id-ID')}\n`;
-    });
-
-    teks += `\n*Total Tagihan: Rp${pesanan.total_harga.toLocaleString('id-ID')}*`;
-    teks += `\n\n_Gunakan ID Detail di atas untuk /ubah atau /hapus._`;
-
-    await kirimPesanAman(chatId, teks);
-}
-
 bot.onText(/^\/pesanan(?:@\w+)?$/, async (msg) => {
     try {
-        await tampilkanPesananAktif(msg.chat.id);
+        const ringkasan = await ambilRingkasanPesananAktif(msg.chat.id);
+        await kirimPesanAman(msg.chat.id, ringkasan.teks);
     } catch (err) {
         await kirimPesanAman(msg.chat.id, `❌ Error Database: ${err.sqlMessage || err.message}`, {});
     }
 });
 
-// ==========================================
-// 4. /beli -> Menjalankan Trigger INSERT
-// ==========================================
 bot.onText(/^\/beli(?:@\w+)?(?:\s+(\d+)\s+(\d+))?$/, async (msg, match) => {
     const chatId = msg.chat.id;
     if (!match[1] || !match[2]) {
-        return kirimPesanAman(chatId, 'Format salah. Gunakan: /beli [id_menu] [jumlah]\nContoh: /beli 1 2');
+        userState.set(chatId, { step: 'WAIT_BELI' });
+        return kirimPesanAman(chatId, 'Masukkan [id_menu] [jumlah]\nContoh: 1 2\n\n_(Ketik /batal untuk membatalkan)_');
     }
 
-    const namaPemesan = msg.from.first_name || 'Pelanggan';
-    const idMenu = parseInt(match[1], 10);
-    const jumlah = parseInt(match[2], 10);
-
     try {
-        const [pesananRows] = await pool.query(
-            'SELECT id_pesanan FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
-            [chatId]
-        );
-
-        let idPesanan;
-        if (pesananRows.length === 0) {
-            const [res] = await pool.query(
-                'INSERT INTO pesanan (chat_id, nama_pemesan) VALUES (?, ?)',
-                [chatId, namaPemesan]
-            );
-            idPesanan = res.insertId;
-        } else {
-            idPesanan = pesananRows[0].id_pesanan;
-        }
-
-        await pool.query(
-            'INSERT INTO detail_pesanan (id_pesanan, id_menu, jumlah) VALUES (?, ?, ?)',
-            [idPesanan, idMenu, jumlah]
-        );
-
-        const balasanTrigger = await ambilPesanTrigger(chatId);
-        await kirimPesanAman(chatId, balasanTrigger);
+        await prosesBeli(chatId, msg.from.first_name, parseInt(match[1], 10), parseInt(match[2], 10));
     } catch (err) {
         await kirimPesanAman(chatId, `❌ Gagal (Ditolak Trigger):\n${err.sqlMessage || err.message}`, {});
     }
 });
 
-// ==========================================
-// 5. /ubah -> Menjalankan Trigger UPDATE
-// ==========================================
 bot.onText(/^\/ubah(?:@\w+)?(?:\s+(\d+)\s+(\d+))?$/, async (msg, match) => {
     const chatId = msg.chat.id;
     if (!match[1] || !match[2]) {
-        return kirimPesanAman(chatId, 'Format salah. Gunakan: /ubah [id_detail] [jumlah_baru]\nContoh: /ubah 1 3');
+        const ringkasan = await ambilRingkasanPesananAktif(chatId);
+        userState.set(chatId, { step: 'WAIT_UBAH' });
+        return kirimPesanAman(
+            chatId,
+            `${ringkasan.teks}\n\nMasukkan \`[id_detail] [jumlah_baru]\`\nContoh: \`1 3\`\n\n_(Ketik \`/batal\` untuk membatalkan)_`
+        );
     }
 
-    const idDetail = parseInt(match[1], 10);
-    const jumlahBaru = parseInt(match[2], 10);
-
     try {
-        const [cek] = await pool.query(`
-            SELECT dp.id_detail, dp.id_pesanan
-            FROM detail_pesanan dp
-            JOIN pesanan p ON dp.id_pesanan = p.id_pesanan
-            WHERE dp.id_detail = ? AND p.chat_id = ? AND p.status = "Aktif"
-        `, [idDetail, chatId]);
-
-        if (cek.length === 0) {
-            return kirimPesanAman(chatId, `ID Detail *${idDetail}* tidak ditemukan pada pesanan aktif Anda.`);
-        }
-
-        await pool.query(
-            'UPDATE detail_pesanan SET jumlah = ? WHERE id_detail = ? AND id_pesanan = ?',
-            [jumlahBaru, idDetail, cek[0].id_pesanan]
-        );
-
-        const balasanTrigger = await ambilPesanTrigger(chatId);
-        await kirimPesanAman(chatId, balasanTrigger);
+        await prosesUbah(chatId, parseInt(match[1], 10), parseInt(match[2], 10));
     } catch (err) {
         await kirimPesanAman(chatId, `❌ Gagal (Ditolak Trigger):\n${err.sqlMessage || err.message}`, {});
     }
 });
 
-// ==========================================
-// 6. /hapus -> Menjalankan Trigger DELETE
-// ==========================================
 bot.onText(/^\/hapus(?:@\w+)?(?:\s+(\d+))?$/, async (msg, match) => {
     const chatId = msg.chat.id;
     if (!match[1]) {
-        return kirimPesanAman(chatId, 'Format salah. Gunakan: /hapus [id_detail]\nContoh: /hapus 1');
+        const ringkasan = await ambilRingkasanPesananAktif(chatId);
+        userState.set(chatId, { step: 'WAIT_HAPUS' });
+        return kirimPesanAman(
+            chatId,
+            `${ringkasan.teks}\n\nMasukkan \`[id_detail]\` yang ingin dihapus\nContoh: \`1\`\n\n_(Ketik \`/batal\` untuk membatalkan)_`
+        );
     }
 
-    const idDetail = parseInt(match[1], 10);
-
     try {
-        const [cek] = await pool.query(`
-            SELECT dp.id_detail, dp.id_pesanan
-            FROM detail_pesanan dp
-            JOIN pesanan p ON dp.id_pesanan = p.id_pesanan
-            WHERE dp.id_detail = ? AND p.chat_id = ? AND p.status = "Aktif"
-        `, [idDetail, chatId]);
-
-        if (cek.length === 0) {
-            return kirimPesanAman(chatId, `ID Detail *${idDetail}* tidak ditemukan pada pesanan aktif Anda.`);
-        }
-
-        await pool.query(
-            'DELETE FROM detail_pesanan WHERE id_detail = ? AND id_pesanan = ?',
-            [idDetail, cek[0].id_pesanan]
-        );
-
-        const balasanTrigger = await ambilPesanTrigger(chatId);
-        await kirimPesanAman(chatId, balasanTrigger);
+        await prosesHapus(chatId, parseInt(match[1], 10));
     } catch (err) {
         await kirimPesanAman(chatId, `❌ Gagal (Ditolak Trigger):\n${err.sqlMessage || err.message}`, {});
     }
 });
 
-// ==========================================
-// 7. /selesai -> Menyelesaikan Pesanan Aktif
-// ==========================================
-async function selesaikanPesananAktif(chatId) {
-    const [rows] = await pool.query(
-        'SELECT id_pesanan, total_harga FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
-        [chatId]
-    );
-
-    if (rows.length === 0) {
-        return kirimPesanAman(chatId, 'Tidak ada pesanan aktif yang perlu diselesaikan.');
-    }
-
-    const pesanan = rows[0];
-    await pool.query('UPDATE pesanan SET status = "Selesai" WHERE id_pesanan = ?', [pesanan.id_pesanan]);
-
-    await kirimPesanAman(
-        chatId,
-        `✅ Pesanan *#${pesanan.id_pesanan}* telah ditandai *Selesai*.\nTotal akhir: *Rp${pesanan.total_harga.toLocaleString('id-ID')}*.`
-    );
-}
-
 bot.onText(/^\/selesai(?:@\w+)?$/, async (msg) => {
+    const chatId = msg.chat.id;
     try {
-        await selesaikanPesananAktif(msg.chat.id);
+        const [rows] = await pool.query(
+            'SELECT id_pesanan, total_harga FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
+            [chatId]
+        );
+
+        if (rows.length === 0) {
+            return kirimPesanAman(chatId, 'Tidak ada pesanan aktif yang perlu diselesaikan.');
+        }
+
+        const pesanan = rows[0];
+        await pool.query('UPDATE pesanan SET status = "Selesai" WHERE id_pesanan = ?', [pesanan.id_pesanan]);
+
+        await kirimPesanAman(
+            chatId,
+            `✅ Pesanan *#${pesanan.id_pesanan}* telah ditandai *Selesai*.\nTotal akhir: *Rp${pesanan.total_harga.toLocaleString('id-ID')}*.`
+        );
     } catch (err) {
-        await kirimPesanAman(msg.chat.id, `❌ Error Database: ${err.sqlMessage || err.message}`, {});
+        await kirimPesanAman(chatId, `❌ Error Database: ${err.sqlMessage || err.message}`, {});
     }
 });
-
-// ==========================================
-// 8. /log -> Menampilkan Riwayat Audit Log
-// ==========================================
-async function tampilkanLogPerubahan(chatId) {
-    const [logs] = await pool.query(
-        'SELECT id_log, aksi, keterangan, waktu_perubahan FROM log_perubahan WHERE chat_id = ? ORDER BY id_log DESC LIMIT 10',
-        [chatId]
-    );
-
-    if (logs.length === 0) {
-        return kirimPesanAman(chatId, 'Belum ada riwayat perubahan yang tercatat di log.', {});
-    }
-
-    let teks = '📜 RIWAYAT LOG PERUBAHAN (10 TERAKHIR)\n\n';
-    logs.forEach((log) => {
-        const waktu = new Date(log.waktu_perubahan).toLocaleTimeString('id-ID');
-        teks += `*[#${log.id_log} | ${log.aksi}]* (${waktu})\n${log.keterangan}\n\n`;
-    });
-
-    await kirimPesanAman(chatId, teks);
-}
 
 bot.onText(/^\/log(?:@\w+)?$/, async (msg) => {
+    const chatId = msg.chat.id;
     try {
-        await tampilkanLogPerubahan(msg.chat.id);
+        const [logs] = await pool.query(
+            'SELECT id_log, aksi, keterangan, waktu_perubahan FROM log_perubahan WHERE chat_id = ? ORDER BY id_log DESC LIMIT 10',
+            [chatId]
+        );
+
+        if (logs.length === 0) {
+            return kirimPesanAman(chatId, 'Belum ada riwayat perubahan yang tercatat di log.', {});
+        }
+
+        let teks = '📜 RIWAYAT LOG PERUBAHAN (10 TERAKHIR)\n\n';
+        logs.forEach((log) => {
+            const waktu = new Date(log.waktu_perubahan).toLocaleTimeString('id-ID');
+            teks += `*[#${log.id_log} | ${log.aksi}]* (${waktu})\n${log.keterangan}\n\n`;
+        });
+
+        await kirimPesanAman(chatId, teks);
     } catch (err) {
-        await kirimPesanAman(msg.chat.id, `❌ Error mengambil log: ${err.sqlMessage || err.message}`, {});
+        await kirimPesanAman(chatId, `❌ Error mengambil log: ${err.sqlMessage || err.message}`, {});
     }
 });
 
 // ==========================================
-// 9. HANDLER TOMBOL INLINE KEYBOARD
+// HANDLER TOMBOL INLINE KEYBOARD
 // ==========================================
 bot.on('callback_query', async (query) => {
     const chatId = query.message.chat.id;
@@ -427,47 +390,49 @@ bot.on('callback_query', async (query) => {
         await bot.answerCallbackQuery(query.id);
 
         switch (data) {
-            case 'op_menu_utama':
-                await kirimMenuUtama(chatId);
-                break;
-
-            case 'op_fitur':
-                await kirimMenuFitur(chatId);
-                break;
-
-            case 'op_select':
+            case 'op_menu':
+                userState.delete(chatId);
                 await tampilkanDaftarMenu(chatId);
                 break;
 
-            case 'op_insert':
+            case 'op_beli':
+                userState.set(chatId, { step: 'WAIT_BELI' });
                 await kirimPesanAman(
                     chatId,
-                    '➕ OPERASI INSERT (Trigger BEFORE & AFTER INSERT)\n\nKetik perintah:\n/beli [id_menu] [jumlah]\nContoh: /beli 1 2'
+                    '➕ INPUT BELI (Trigger INSERT)\n\nKetik [id_menu] [jumlah]\nContoh: 1 2\n\n_(Ketik /batal untuk membatalkan)_'
                 );
                 break;
 
-            case 'op_update':
+            case 'op_ubah': {
+                const ringkasan = await ambilRingkasanPesananAktif(chatId);
+                userState.set(chatId, { step: 'WAIT_UBAH' });
                 await kirimPesanAman(
                     chatId,
-                    '✏️ OPERASI UPDATE (Trigger BEFORE & AFTER UPDATE)\n\nCek ID Detail lewat /pesanan, lalu ketik:\n/ubah [id_detail] [jumlah_baru]\nContoh: /ubah 1 3'
+                    `✏️ *INPUT UBAH JUMLAH (Trigger UPDATE)*\n\n${ringkasan.teks}\n\nKetik \`[id_detail] [jumlah_baru]\`\nContoh: \`1 3\`\n\n_(Ketik \`/batal\` untuk membatalkan)_`
                 );
                 break;
+            }
 
-            case 'op_delete':
+            case 'op_hapus': {
+                const ringkasan = await ambilRingkasanPesananAktif(chatId);
+                userState.set(chatId, { step: 'WAIT_HAPUS' });
                 await kirimPesanAman(
                     chatId,
-                    '🗑️ OPERASI DELETE (Trigger AFTER DELETE)\n\nCek ID Detail lewat /pesanan, lalu ketik:\n/hapus [id_detail]\nContoh: /hapus 1'
+                    `🗑️ *INPUT HAPUS ITEM (Trigger DELETE)*\n\n${ringkasan.teks}\n\nKetik \`[id_detail]\` yang ingin dihapus\nContoh: \`1\`\n\n_(Ketik \`/batal\` untuk membatalkan)_`
                 );
                 break;
+            }
 
             case 'op_search':
+                userState.set(chatId, { step: 'WAIT_SEARCH' });
                 await kirimPesanAman(
                     chatId,
-                    '🔍 OPERASI SEARCH (SELECT LIKE)\n\nKetik perintah:\n/cari [kata_kunci]\nContoh: /cari kopi atau /cari Makanan'
+                    '🔍 INPUT PENCARIAN MENU\n\nKetik nama menu atau kategori\nContoh: kopi atau Makanan\n\n_(Ketik /batal untuk membatalkan)_'
                 );
                 break;
 
             case 'op_status_db': {
+                userState.delete(chatId);
                 const [[dbInfo]] = await pool.query('SELECT DATABASE() AS db, VERSION() AS versi');
                 const [[menuCount]] = await pool.query('SELECT COUNT(*) AS total FROM menu');
                 const [[pesananCount]] = await pool.query('SELECT COUNT(*) AS total FROM pesanan');
@@ -487,6 +452,7 @@ bot.on('callback_query', async (query) => {
             }
 
             case 'op_daftar_tabel': {
+                userState.delete(chatId);
                 const [tables] = await pool.query('SHOW FULL TABLES');
                 const daftar = tables.map((row) => {
                     const values = Object.values(row);
@@ -497,59 +463,6 @@ bot.on('callback_query', async (query) => {
                 break;
             }
 
-            case 'fitur_triggers': {
-                const [triggers] = await pool.query('SHOW TRIGGERS');
-                const daftar = triggers
-                    .map((t) => `• *${t.Trigger}*\n  _${t.Timing} ${t.Event}_ pada tabel \`${t.Table}\``)
-                    .join('\n\n');
-
-                await kirimPesanAman(chatId, `⚙️ *DAFTAR TRIGGER AKTIF (${triggers.length})*\n\n${daftar || 'Belum ada trigger.'}`);
-                break;
-            }
-
-            case 'fitur_uji_trigger':
-                await kirimPesanAman(
-                    chatId,
-                    [
-                        '🧪 PANDUAN UJI 5 TRIGGER DATABASE',
-                        '',
-                        '1. BEFORE & AFTER INSERT:',
-                        '   Ketik /beli 1 2 (cek stok berkurang & subtotal otomatis).',
-                        '2. BEFORE & AFTER UPDATE:',
-                        '   Ketik /pesanan untuk lihat id_detail, lalu /ubah [id_detail] 4.',
-                        '3. AFTER DELETE:',
-                        '   Ketik /hapus [id_detail] (cek stok kembali & total berkurang).'
-                    ].join('\n')
-                );
-                break;
-
-            case 'fitur_views': {
-                const [views] = await pool.query('SELECT * FROM v_audit_log ORDER BY id_log DESC LIMIT 5');
-                if (views.length === 0) {
-                    await kirimPesanAman(chatId, 'View v_audit_log masih kosong. Lakukan transaksi /beli terlebih dahulu.');
-                    break;
-                }
-
-                const isi = views
-                    .map((v) => `#${v.id_log} | *${v.jenis_trigger}* | ${v.nama_menu}\nPorsi: ${v.porsi} | Stok: ${v.stok} | Total: ${v.total_harga}`)
-                    .join('\n\n');
-
-                await kirimPesanAman(chatId, `📊 *VIEW: v_audit_log (5 TERAKHIR)*\n\n${isi}`);
-                break;
-            }
-
-            case 'fitur_log':
-                await tampilkanLogPerubahan(chatId);
-                break;
-
-            case 'fitur_pesanan':
-                await tampilkanPesananAktif(chatId);
-                break;
-
-            case 'fitur_selesai':
-                await selesaikanPesananAktif(chatId);
-                break;
-
             default:
                 break;
         }
@@ -558,7 +471,71 @@ bot.on('callback_query', async (query) => {
     }
 });
 
-console.log('Bot Telegram Kafe (Inline Keyboard + Trigger Audit Log) sedang berjalan...');
+// ==========================================
+// HANDLER INPUT TEKS BERDASARKAN TOMBOL YANG DIPILIH
+// ==========================================
+bot.on('message', async (msg) => {
+    const chatId = msg.chat.id;
+    const text = (msg.text || '').trim();
+
+    // Abaikan jika kosong atau merupakan command slash (/)
+    if (!text || text.startsWith('/')) return;
+
+    const state = userState.get(chatId);
+    if (!state) return;
+
+    try {
+        if (state.step === 'WAIT_BELI') {
+            const parts = text.split(/\s+/);
+            const idMenu = parseInt(parts[0], 10);
+            const jumlah = parseInt(parts[1], 10);
+
+            if (parts.length < 2 || Number.isNaN(idMenu) || Number.isNaN(jumlah)) {
+                return kirimPesanAman(chatId, 'Format input salah. Ketik [id_menu] [jumlah], contoh: 1 2 atau /batal.');
+            }
+
+            userState.delete(chatId);
+            await prosesBeli(chatId, msg.from.first_name, idMenu, jumlah);
+            return;
+        }
+
+        if (state.step === 'WAIT_UBAH') {
+            const parts = text.split(/\s+/);
+            const idDetail = parseInt(parts[0], 10);
+            const jumlahBaru = parseInt(parts[1], 10);
+
+            if (parts.length < 2 || Number.isNaN(idDetail) || Number.isNaN(jumlahBaru)) {
+                return kirimPesanAman(chatId, 'Format input salah. Ketik [id_detail] [jumlah_baru], contoh: 1 3 atau /batal.');
+            }
+
+            userState.delete(chatId);
+            await prosesUbah(chatId, idDetail, jumlahBaru);
+            return;
+        }
+
+        if (state.step === 'WAIT_HAPUS') {
+            const idDetail = parseInt(text, 10);
+
+            if (Number.isNaN(idDetail)) {
+                return kirimPesanAman(chatId, 'Input harus berupa angka id_detail, contoh: 1 atau /batal.');
+            }
+
+            userState.delete(chatId);
+            await prosesHapus(chatId, idDetail);
+            return;
+        }
+
+        if (state.step === 'WAIT_SEARCH') {
+            userState.delete(chatId);
+            await cariMenu(chatId, text);
+        }
+    } catch (err) {
+        userState.delete(chatId);
+        await kirimPesanAman(chatId, `❌ Gagal (Ditolak Trigger):\n${err.sqlMessage || err.message}`, {});
+    }
+});
+
+console.log('Bot Telegram Kafe (Inline Keyboard + Guided Input) sedang berjalan...');
 
 const shutdown = async () => {
     console.log('Menghentikan bot dan menutup koneksi database...');
