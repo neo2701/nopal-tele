@@ -2,6 +2,11 @@ require('dotenv').config();
 const TelegramBot = require('node-telegram-bot-api');
 const mysql = require('mysql2/promise');
 
+if (!process.env.BOT_TOKEN || process.env.BOT_TOKEN === 'ISI_TOKEN_BOT_TELEGRAM_ANDA') {
+    console.error('ERROR: BOT_TOKEN belum diisi di file .env!');
+    process.exit(1);
+}
+
 // Inisialisasi Bot Telegram (Polling)
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
 
@@ -9,14 +14,16 @@ const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: true });
 // Contoh nilai: { step: 'WAIT_BELI' } | { step: 'WAIT_UBAH' } | { step: 'WAIT_HAPUS' } | { step: 'WAIT_SEARCH' }
 const userState = new Map();
 
-// Konfigurasi Koneksi Database MySQL di Server Hosting
+// Konfigurasi Koneksi Database MySQL
 const pool = mysql.createPool({
-    host: process.env.DB_HOST,
-    port: process.env.DB_PORT || 3306,
+    host: process.env.DB_HOST || 'db',
+    port: Number(process.env.DB_PORT) || 3306,
     user: process.env.DB_USER,
     password: process.env.DB_PASSWORD,
-    database: process.env.DB_NAME,
+    database: process.env.DB_NAME || 'db_kafe',
     charset: 'utf8mb4',
+    // Dibutuhkan oleh mysql2 untuk plugin auth default MySQL 8 (caching_sha2_password) di jaringan internal Docker
+    allowPublicKeyRetrieval: true,
     waitForConnections: true,
     connectionLimit: 10,
     queueLimit: 0
@@ -26,7 +33,7 @@ const pool = mysql.createPool({
 (async () => {
     try {
         const connection = await pool.getConnection();
-        console.log('Berhasil terhubung ke database MySQL di server hosting!');
+        console.log('Berhasil terhubung ke database MySQL dengan charset utf8mb4!');
         connection.release();
     } catch (err) {
         console.error('Gagal terhubung ke database:', err.message);
@@ -58,7 +65,7 @@ async function ambilPesanTrigger(chatId) {
 // ==========================================
 async function tampilkanDaftarMenu(chatId) {
     const [rows] = await pool.query('SELECT * FROM menu ORDER BY kategori, id_menu');
-    let teks = '*DAFTAR MENU KAFE*\n';
+    let teks = 'DAFTAR MENU KAFE\n';
     let kategori = '';
 
     rows.forEach((item) => {
@@ -69,7 +76,7 @@ async function tampilkanDaftarMenu(chatId) {
         teks += `[${item.id_menu}] ${item.nama_menu} - Rp${item.harga.toLocaleString('id-ID')} (Stok: ${item.stok})\n`;
     });
 
-    teks += '\nTekan tombol *➕ BELI* atau ketik `/beli [ID] [Jumlah]` untuk memesan.';
+    teks += '\nTekan tombol ➕ BELI atau ketik /beli [ID] [Jumlah] untuk memesan.';
     await kirimPesanAman(chatId, teks);
 }
 
@@ -99,7 +106,7 @@ async function ambilRingkasanPesananAktif(chatId) {
     );
 
     if (pesananRows.length === 0) {
-        return { ada: false, teks: 'Belum ada pesanan aktif. Pilih *➕ BELI* atau ketik `/beli [id_menu] [jumlah]`.' };
+        return { ada: false, teks: 'Belum ada pesanan aktif. Pilih ➕ BELI atau ketik /beli [id_menu] [jumlah].' };
     }
 
     const pesanan = pesananRows[0];
@@ -126,7 +133,7 @@ async function ambilRingkasanPesananAktif(chatId) {
 }
 
 async function prosesBeli(chatId, namaPemesan, idMenu, jumlah) {
-    let [pesananRows] = await pool.query(
+    const [pesananRows] = await pool.query(
         'SELECT id_pesanan FROM pesanan WHERE chat_id = ? AND status = "Aktif" ORDER BY id_pesanan DESC LIMIT 1',
         [chatId]
     );
@@ -200,7 +207,7 @@ async function kirimMenuUtama(chatId) {
     userState.delete(chatId);
 
     const teks = [
-        '*MYSQL MANAGEMENT SYSTEM - DB KAFE*',
+        'MYSQL MANAGEMENT SYSTEM - DB KAFE',
         '',
         'Selamat datang!',
         'Silakan pilih operasi database:'
@@ -256,7 +263,7 @@ bot.onText(/^\/cari(?:@\w+)?(?:\s+(.+))?$/, async (msg, match) => {
     const keyword = match[1] ? match[1].trim() : '';
     if (!keyword) {
         userState.set(chatId, { step: 'WAIT_SEARCH' });
-        return kirimPesanAman(chatId, 'Silakan ketik kata kunci menu yang ingin dicari (contoh: `kopi` atau `Makanan`). Ketik `/batal` untuk membatalkan.');
+        return kirimPesanAman(chatId, 'Silakan ketik kata kunci menu yang ingin dicari (contoh: kopi atau Makanan). Ketik /batal untuk membatalkan.');
     }
     try {
         await cariMenu(chatId, keyword);
@@ -278,7 +285,7 @@ bot.onText(/^\/beli(?:@\w+)?(?:\s+(\d+)\s+(\d+))?$/, async (msg, match) => {
     const chatId = msg.chat.id;
     if (!match[1] || !match[2]) {
         userState.set(chatId, { step: 'WAIT_BELI' });
-        return kirimPesanAman(chatId, 'Masukkan `[id_menu] [jumlah]`\nContoh: `1 2`\n\n_(Ketik `/batal` untuk membatalkan)_');
+        return kirimPesanAman(chatId, 'Masukkan [id_menu] [jumlah]\nContoh: 1 2\n\n_(Ketik /batal untuk membatalkan)_');
     }
 
     try {
@@ -360,7 +367,7 @@ bot.onText(/^\/log(?:@\w+)?$/, async (msg) => {
             return kirimPesanAman(chatId, 'Belum ada riwayat perubahan yang tercatat di log.', {});
         }
 
-        let teks = '*📜 RIWAYAT LOG PERUBAHAN (10 TERAKHIR)*\n\n';
+        let teks = '📜 RIWAYAT LOG PERUBAHAN (10 TERAKHIR)\n\n';
         logs.forEach((log) => {
             const waktu = new Date(log.waktu_perubahan).toLocaleTimeString('id-ID');
             teks += `*[#${log.id_log} | ${log.aksi}]* (${waktu})\n${log.keterangan}\n\n`;
@@ -392,7 +399,7 @@ bot.on('callback_query', async (query) => {
                 userState.set(chatId, { step: 'WAIT_BELI' });
                 await kirimPesanAman(
                     chatId,
-                    '➕ *INPUT BELI (Trigger INSERT)*\n\nKetik `[id_menu] [jumlah]`\nContoh: `1 2`\n\n_(Ketik `/batal` untuk membatalkan)_'
+                    '➕ INPUT BELI (Trigger INSERT)\n\nKetik [id_menu] [jumlah]\nContoh: 1 2\n\n_(Ketik /batal untuk membatalkan)_'
                 );
                 break;
 
@@ -420,7 +427,7 @@ bot.on('callback_query', async (query) => {
                 userState.set(chatId, { step: 'WAIT_SEARCH' });
                 await kirimPesanAman(
                     chatId,
-                    '🔍 *INPUT PENCARIAN MENU*\n\nKetik nama menu atau kategori\nContoh: `kopi` atau `Makanan`\n\n_(Ketik `/batal` untuk membatalkan)_'
+                    '🔍 INPUT PENCARIAN MENU\n\nKetik nama menu atau kategori\nContoh: kopi atau Makanan\n\n_(Ketik /batal untuk membatalkan)_'
                 );
                 break;
 
@@ -432,7 +439,7 @@ bot.on('callback_query', async (query) => {
                 const [[logCount]] = await pool.query('SELECT COUNT(*) AS total FROM log_perubahan');
 
                 const teks = [
-                    '🛠️ *STATUS DATABASE*',
+                    '🛠️ STATUS DATABASE',
                     '',
                     `• Database: \`${dbInfo.db}\``,
                     `• Versi MySQL: \`${dbInfo.versi}\``,
@@ -484,7 +491,7 @@ bot.on('message', async (msg) => {
             const jumlah = parseInt(parts[1], 10);
 
             if (parts.length < 2 || Number.isNaN(idMenu) || Number.isNaN(jumlah)) {
-                return kirimPesanAman(chatId, 'Format input salah. Ketik `[id_menu] [jumlah]`, contoh: `1 2` atau `/batal`.');
+                return kirimPesanAman(chatId, 'Format input salah. Ketik [id_menu] [jumlah], contoh: 1 2 atau /batal.');
             }
 
             userState.delete(chatId);
@@ -498,7 +505,7 @@ bot.on('message', async (msg) => {
             const jumlahBaru = parseInt(parts[1], 10);
 
             if (parts.length < 2 || Number.isNaN(idDetail) || Number.isNaN(jumlahBaru)) {
-                return kirimPesanAman(chatId, 'Format input salah. Ketik `[id_detail] [jumlah_baru]`, contoh: `1 3` atau `/batal`.');
+                return kirimPesanAman(chatId, 'Format input salah. Ketik [id_detail] [jumlah_baru], contoh: 1 3 atau /batal.');
             }
 
             userState.delete(chatId);
@@ -510,7 +517,7 @@ bot.on('message', async (msg) => {
             const idDetail = parseInt(text, 10);
 
             if (Number.isNaN(idDetail)) {
-                return kirimPesanAman(chatId, 'Input harus berupa angka `id_detail`, contoh: `1` atau `/batal`.');
+                return kirimPesanAman(chatId, 'Input harus berupa angka id_detail, contoh: 1 atau /batal.');
             }
 
             userState.delete(chatId);
@@ -529,3 +536,13 @@ bot.on('message', async (msg) => {
 });
 
 console.log('Bot Telegram Kafe (Inline Keyboard + Guided Input) sedang berjalan...');
+
+const shutdown = async () => {
+    console.log('Menghentikan bot dan menutup koneksi database...');
+    await bot.stopPolling();
+    await pool.end();
+    process.exit(0);
+};
+
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
