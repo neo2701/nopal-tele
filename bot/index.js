@@ -226,6 +226,7 @@ async function kirimMenuUtama(chatId) {
                     { text: '🗑️ HAPUS', callback_data: 'op_hapus' }
                 ],
                 [
+                    { text: '🧾 PESANAN', callback_data: 'op_pesanan' },
                     { text: '🔍 SEARCH', callback_data: 'op_search' }
                 ],
                 [
@@ -420,6 +421,13 @@ bot.on('callback_query', async (query) => {
                     chatId,
                     `🗑️ *INPUT HAPUS ITEM (Trigger DELETE)*\n\n${ringkasan.teks}\n\nKetik \`[id_detail]\` yang ingin dihapus\nContoh: \`1\`\n\n_(Ketik \`/batal\` untuk membatalkan)_`
                 );
+                break;
+            }
+
+            case 'op_pesanan': {
+                userState.delete(chatId);
+                const ringkasan = await ambilRingkasanPesananAktif(chatId);
+                await kirimPesanAman(chatId, ringkasan.teks);
                 break;
             }
 
