@@ -52,12 +52,15 @@ Secara default `BIND_IP=127.0.0.1` membatasi port `8080` dan `3306` hanya ke loc
 
 ## Perintah Bot Telegram
 
-- `/start` atau `/help` — Menampilkan panduan perintah
-- `/menu` — Melihat daftar 30 menu kafe
+- `/start`, `/help`, atau `/menu` — Menampilkan menu tombol interaktif utama
+- `/fitur` — Menampilkan menu fitur lanjutan database (Trigger, View `v_audit_log`, Log, Pesanan)
+- `/katalog` — Melihat daftar 30 menu kafe dalam bentuk teks
+- `/cari [kata]` — Mencari menu berdasarkan nama atau kategori
 - `/pesanan` — Melihat pesanan aktif dan `ID Detail`
 - `/beli [id_menu] [jumlah]` — Tambah pesanan (memicu Trigger `INSERT`)
 - `/ubah [id_detail] [jumlah_baru]` — Ubah jumlah item (memicu Trigger `UPDATE`)
 - `/hapus [id_detail]` — Hapus item pesanan (memicu Trigger `DELETE`)
+- `/selesai` — Menyelesaikan dan menutup pesanan aktif
 - `/log` — Melihat 10 riwayat log perubahan terakhir dari `log_perubahan`
 
 ## Menghentikan / Reset Database
